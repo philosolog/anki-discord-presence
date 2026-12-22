@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+meta.json
+dist/
+*.ankiaddon
+.venv/
+uv.lock
+.DS_Store

@@ -1,0 +1,18 @@
+{
+  "enabled": true,
+  "client_id": "",
+  "details": "{state}",
+  "state": "{new} new · {left} left · {done} done",
+  "large_image": "",
+  "large_text": "Anki",
+  "small_image": "",
+  "small_text": "",
+  "buttons": [],
+  "show_elapsed_time": true,
+  "update_interval_seconds": 5,
+  "idle_after_seconds": 300,
+  "hide_when_idle": false,
+  "idle_details": "Slacking",
+  "idle_state": "",
+  "debug": false
+}
