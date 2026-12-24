@@ -2,6 +2,7 @@
 
 import contextlib
 import sys
+import threading
 import time
 
 from aqt import gui_hooks, mw
@@ -14,6 +15,7 @@ from .discord_ipc import DiscordIPC
 ADDON = __name__.split(".")[0]
 
 _MAX_LEN = 128
+_MAX_INTERVAL = 24 * 60 * 60  # seconds; QTimer overflows at about 24 days
 
 
 class _SafeDict(dict):
@@ -22,6 +24,8 @@ class _SafeDict(dict):
 
 
 def _render(template, ctx):
+    if template is None:
+        return ""
     try:
         return str(template).format_map(_SafeDict(ctx)).strip()
     except Exception:
@@ -34,8 +38,13 @@ class RichPresence:
         self._ipc = None
         self._timer = None
         self._action = None
-        self._busy = False
         self._enabled = True
+        # What Discord should show: (client_id, activity), or None to disconnect.
+        # Set on the main thread, applied by at most one background worker.
+        self._wanted = None
+        self._changed = False
+        self._working = False
+        self._lock = threading.Lock()
         self._start = int(time.time())
         self._last_active = time.time()
         self._state = ""
@@ -70,7 +79,7 @@ class RichPresence:
 
     def _on_profile_close(self):
         self._timer.stop()
-        mw.taskman.run_in_background(self._clear_and_disconnect)
+        self._publish(None)
 
     def _on_state_change(self, new_state, _old_state):
         self._state = new_state
@@ -92,6 +101,8 @@ class RichPresence:
         if self._action is not None:
             self._action.setChecked(enabled)
         if persist:
+            # The config may have been edited since the last tick.
+            self._cfg = mw.addonManager.getConfig(ADDON) or self._cfg
             self._cfg["enabled"] = enabled
             mw.addonManager.writeConfig(ADDON, self._cfg)
         if enabled == self._enabled:
@@ -105,16 +116,20 @@ class RichPresence:
                 self._tick()
         else:
             self._timer.stop()
-            mw.taskman.run_in_background(self._clear_and_disconnect)
+            self._publish(None)
 
     # -- helpers --------------------------------------------------------
 
     def _interval_ms(self):
         try:
             seconds = int(self._cfg.get("update_interval_seconds", 15))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             seconds = 15
-        return max(5, seconds) * 1000
+        return min(max(5, seconds), _MAX_INTERVAL) * 1000
+
+    def _client_id(self):
+        # An ID pasted without quotes is a valid JSON number.
+        return str(self._cfg.get("client_id") or "").strip()
 
     def _touch(self):
         self._last_active = time.time()
@@ -125,12 +140,9 @@ class RichPresence:
 
     def _apply_cfg(self, new_cfg):
         """Adopt a fresh config dict, reacting to the values that matter."""
-        old_id = (self._cfg.get("client_id") or "").strip()
         old_interval = self._interval_ms()
         self._cfg = new_cfg
 
-        if (new_cfg.get("client_id") or "").strip() != old_id:
-            mw.taskman.run_in_background(self._disconnect)
         if self._timer is not None and self._interval_ms() != old_interval:
             self._timer.setInterval(self._interval_ms())
         self._set_enabled(new_cfg.get("enabled", True), persist=False)
@@ -138,25 +150,30 @@ class RichPresence:
     # -- update loop --------------------------------------------------------
 
     def _tick(self):
-        if not self._enabled or mw.col is None:
+        # While Anki shows a progress dialog, a long operation (sync, import...)
+        # may hold the collection, and reading stats would freeze the UI.
+        if not self._enabled or mw.col is None or mw.progress.busy():
             return
         # Re-read config every tick so plain file edits also take effect.
         self._apply_cfg(mw.addonManager.getConfig(ADDON) or self._cfg)
-        if not self._enabled or not (self._cfg.get("client_id") or "").strip():
+        if not self._enabled:
             return
-        job = self._build()
-        mw.taskman.run_in_background(lambda: self._send(job))
+        client_id = self._client_id()
+        if client_id:
+            self._publish((client_id, self._build()))
+        elif self._wanted is not None:
+            self._publish(None)
 
     def _build(self):
         ctx = stats.context(self._state)
         cfg = self._cfg
         try:
             idle_after = int(cfg.get("idle_after_seconds", 300))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             idle_after = 300
         idle = idle_after > 0 and (time.time() - self._last_active) > idle_after
         if idle and cfg.get("hide_when_idle"):
-            return ("clear", None)
+            return None
 
         details_tpl = cfg.get("idle_details" if idle else "details", "")
         state_tpl = cfg.get("idle_state" if idle else "state", "")
@@ -185,37 +202,61 @@ class RichPresence:
             activity["timestamps"] = {"start": self._start}
 
         buttons = []
-        for btn in cfg.get("buttons") or []:
+        entries = cfg.get("buttons")
+        for btn in entries if isinstance(entries, list) else []:
+            if not isinstance(btn, dict):
+                continue
             label, url = btn.get("label"), btn.get("url")
             if label and url:
                 buttons.append({"label": str(label)[:32], "url": str(url)})
         if buttons:
             activity["buttons"] = buttons[:2]
 
-        return ("set", activity or None)
+        return activity or None
+
+    def _publish(self, wanted):
+        with self._lock:
+            self._wanted = wanted
+            self._changed = True
+            if self._working:
+                return  # the running worker will pick it up
+            self._working = True
+        try:
+            # Stay off the queue Anki runs its collection operations on.
+            mw.taskman.run_in_background(self._work, uses_collection=False)
+        except TypeError:  # older Anki
+            mw.taskman.run_in_background(self._work)
 
     # -- socket side (runs on a background thread) -----------------------
 
-    def _send(self, job):
-        if self._busy:
-            return
-        self._busy = True
-        action, activity = job
+    def _work(self):
+        while True:
+            with self._lock:
+                if not self._changed:
+                    self._working = False
+                    return
+                self._changed = False
+                wanted = self._wanted
+            # An error must not end the loop with _working still set.
+            with contextlib.suppress(Exception):
+                if wanted is None:
+                    self._clear_and_disconnect()
+                else:
+                    self._send(*wanted)
+
+    def _send(self, client_id, activity):
         try:
+            if self._ipc is not None and self._ipc.client_id != client_id:
+                self._disconnect()
             if self._ipc is None:
-                ipc = DiscordIPC((self._cfg.get("client_id") or "").strip())
+                ipc = DiscordIPC(client_id)
                 ipc.connect()
                 self._ipc = ipc
                 self._log("connected")
-            if action == "clear":
-                self._ipc.clear_activity()
-            else:
-                self._ipc.set_activity(activity)
+            self._ipc.set_activity(activity)
         except Exception as e:
-            self._log("send failed:", e)
             self._disconnect()
-        finally:
-            self._busy = False
+            self._log("send failed:", e)
 
     def _clear_and_disconnect(self):
         if self._ipc is not None:

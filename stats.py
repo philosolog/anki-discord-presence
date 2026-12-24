@@ -37,12 +37,16 @@ def _colour_counts():
 
 
 def _done_today():
-    """Distinct cards answered so far today (matches Anki's "done today")."""
+    """Distinct cards answered so far today (matches Anki's "done today").
+
+    Manual and automatic reschedules are logged with ease 0; they aren't answers.
+    """
     try:
         cutoff_ms = (mw.col.sched.day_cutoff - 86400) * 1000
         return (
             mw.col.db.scalar(
-                "select count(distinct cid) from revlog where id >= ?", cutoff_ms
+                "select count(distinct cid) from revlog where id >= ? and ease > 0",
+                cutoff_ms,
             )
             or 0
         )

@@ -59,6 +59,9 @@ needs no dependencies and no build backend. `pyproject.toml` exists only so
 `uv sync` can pull `aqt` / `pyqt6` into a local `.venv` for editor
 autocomplete and type-checking against Anki's API.
 
+The tests need neither Anki nor Discord:
+`python -m unittest discover -s tests`.
+
 ## How it works
 
 - A `QTimer` refreshes the presence every `update_interval_seconds` and on every

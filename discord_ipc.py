@@ -10,10 +10,17 @@ import os
 import socket
 import struct
 import sys
+import time
 import uuid
 
 _OP_HANDSHAKE = 0
 _OP_FRAME = 1
+_OP_CLOSE = 2
+_OP_PING = 3
+_OP_PONG = 4
+
+_TIMEOUT = 5  # seconds to wait for Discord to answer
+_MAX_FRAME = 1024 * 1024  # far above any reply we expect
 
 
 class DiscordIPCError(Exception):
@@ -33,7 +40,11 @@ class DiscordIPC:
             self._connect_windows()
         else:
             self._connect_unix()
-        self._handshake()
+        try:
+            self._handshake()
+        except Exception:
+            self.close()
+            raise
 
     def _connect_windows(self):
         last = None
@@ -66,6 +77,7 @@ class DiscordIPC:
             for i in range(10):
                 path = os.path.join(base, sub, f"discord-ipc-{i}")
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(_TIMEOUT)
                 try:
                     s.connect(path)
                     self._sock = s
@@ -77,10 +89,11 @@ class DiscordIPC:
 
     def _handshake(self):
         self._write(_OP_HANDSHAKE, {"v": 1, "client_id": self.client_id})
-        _op, data = self._read()
+        data = self._read_reply()
         if data.get("evt") == "ERROR":
-            msg = data.get("data", {}).get("message", "handshake rejected")
-            raise DiscordIPCError(msg)
+            detail = data.get("data")
+            msg = detail.get("message") if isinstance(detail, dict) else None
+            raise DiscordIPCError(msg or "handshake rejected")
 
     # -- activity -----------------------------------------------------------
 
@@ -95,7 +108,7 @@ class DiscordIPC:
     def _frame(self, payload):
         payload["nonce"] = str(uuid.uuid4())
         self._write(_OP_FRAME, payload)
-        self._read()
+        self._read_reply()
 
     # -- framing ----------------------------------------------------------
 
@@ -108,22 +121,55 @@ class DiscordIPC:
             self._pipe.write(buf)
             self._pipe.flush()
 
-    def _read(self):
-        header = self._recv_exact(8)
-        _op, length = struct.unpack("<II", header)
-        return _op, json.loads(self._recv_exact(length).decode("utf-8"))
+    def _read_reply(self):
+        """Return the next reply, dealing with control frames along the way."""
+        deadline = time.monotonic() + _TIMEOUT
+        while True:
+            op, data = self._read(deadline)
+            if op == _OP_PING:
+                self._write(_OP_PONG, data)
+                continue
+            if not isinstance(data, dict):
+                raise DiscordIPCError("unexpected reply from Discord")
+            if op == _OP_CLOSE:
+                msg = data.get("message") or "no reason given"
+                raise DiscordIPCError(f"Discord closed the connection: {msg}")
+            return data
 
-    def _recv_exact(self, n):
+    def _read(self, deadline):
+        op, length = struct.unpack("<II", self._recv_exact(8, deadline))
+        if length > _MAX_FRAME:
+            raise DiscordIPCError(f"oversized frame from Discord ({length} bytes)")
+        return op, json.loads(self._recv_exact(length, deadline).decode("utf-8"))
+
+    def _recv_exact(self, n, deadline):
         out = b""
         while len(out) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise DiscordIPCError("timed out waiting for Discord")
             if self._sock is not None:
+                self._sock.settimeout(remaining)
                 chunk = self._sock.recv(n - len(out))
+                self._sock.settimeout(_TIMEOUT)
             else:
-                chunk = self._pipe.read(n - len(out))
+                # A blocking pipe read can't be interrupted, not even by
+                # closing the pipe, so only read what has already arrived.
+                available = self._pipe_available()
+                if not available:
+                    time.sleep(0.01)
+                    continue
+                chunk = self._pipe.read(min(available, n - len(out)))
             if not chunk:
                 raise DiscordIPCError("Discord closed the connection")
             out += chunk
         return out
+
+    def _pipe_available(self):
+        import _winapi
+        import msvcrt
+
+        return _winapi.PeekNamedPipe(msvcrt.get_osfhandle(self._pipe.fileno()), 0)[0]
 
     # -- teardown ----------------------------------------------------------
 
