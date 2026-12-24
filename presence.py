@@ -39,6 +39,7 @@ class RichPresence:
         self._timer = None
         self._action = None
         self._enabled = True
+        self._profile_open = False
         # What Discord should show: (client_id, activity), or None to disconnect.
         # Set on the main thread, applied by at most one background worker.
         self._wanted = None
@@ -71,6 +72,7 @@ class RichPresence:
         gui_hooks.reviewer_did_show_question.append(lambda *_: self._touch())
 
     def _on_profile_open(self):
+        self._profile_open = True
         self._start = int(time.time())
         self._touch()
         if self._enabled:
@@ -78,6 +80,8 @@ class RichPresence:
             self._tick()
 
     def _on_profile_close(self):
+        # The collection stays loaded a while longer, e.g. for the closing sync.
+        self._profile_open = False
         self._timer.stop()
         self._publish(None)
 
@@ -152,7 +156,9 @@ class RichPresence:
     def _tick(self):
         # While Anki shows a progress dialog, a long operation (sync, import...)
         # may hold the collection, and reading stats would freeze the UI.
-        if not self._enabled or mw.col is None or mw.progress.busy():
+        if not self._enabled or not self._profile_open:
+            return
+        if mw.col is None or mw.progress.busy():
             return
         # Re-read config every tick so plain file edits also take effect.
         self._apply_cfg(mw.addonManager.getConfig(ADDON) or self._cfg)
@@ -253,7 +259,9 @@ class RichPresence:
                 ipc.connect()
                 self._ipc = ipc
                 self._log("connected")
-            self._ipc.set_activity(activity)
+            error = self._ipc.set_activity(activity)
+            if error:
+                self._log("Discord rejected the activity:", error)
         except Exception as e:
             self._disconnect()
             self._log("send failed:", e)

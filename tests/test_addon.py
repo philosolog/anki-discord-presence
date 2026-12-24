@@ -139,6 +139,10 @@ class SocketIPCTest(unittest.TestCase):
         self.assertEqual(self.recv_frame()[0], 1)
         self.assertEqual(self.recv_frame(), (4, {"n": 7}))
 
+    def test_activity_error_is_returned(self):
+        self.send(frame(1, {"evt": "ERROR", "data": {"message": "bad url"}}))
+        self.assertEqual(self.call(self.ipc.set_activity, {}), "bad url")
+
     def test_oversized_frame_is_refused(self):
         self.send(struct.pack("<II", 1, 0xFFFFFFFF))
         result = self.call(self.ipc.set_activity, None)
@@ -280,6 +284,23 @@ class PresenceTest(unittest.TestCase):
         self.rp._on_profile_close()
         self.settle()
         self.assertEqual(FakeIPC.live, [])
+
+    def test_screen_change_while_profile_closes(self):
+        # The collection stays loaded after profile_will_close, during sync.
+        self.open()
+        self.rp._on_profile_close()
+        self.rp._on_state_change("deckBrowser", "review")
+        self.settle()
+        self.assertEqual(FakeIPC.live, [])
+
+    def test_rejected_activity_is_logged(self):
+        with (
+            mock.patch.object(FakeIPC, "set_activity", return_value="bad url"),
+            mock.patch.object(self.rp, "_log") as log,
+        ):
+            self.open()
+        log.assert_called_with("Discord rejected the activity:", "bad url")
+        self.assertEqual(len(FakeIPC.live), 1)
 
     def test_reopened_profile_reconnects(self):
         self.open()

@@ -89,16 +89,24 @@ class DiscordIPC:
 
     def _handshake(self):
         self._write(_OP_HANDSHAKE, {"v": 1, "client_id": self.client_id})
-        data = self._read_reply()
-        if data.get("evt") == "ERROR":
-            detail = data.get("data")
-            msg = detail.get("message") if isinstance(detail, dict) else None
-            raise DiscordIPCError(msg or "handshake rejected")
+        error = self._error(self._read_reply())
+        if error:
+            raise DiscordIPCError(error)
+
+    @staticmethod
+    def _error(reply):
+        """Return the message of an ERROR reply, or None if it isn't one."""
+        if reply.get("evt") != "ERROR":
+            return None
+        detail = reply.get("data")
+        msg = detail.get("message") if isinstance(detail, dict) else None
+        return msg or "rejected without a reason"
 
     # -- activity -----------------------------------------------------------
 
     def set_activity(self, activity):
-        self._frame(
+        """Returns Discord's error message if it rejected the activity."""
+        return self._frame(
             {"cmd": "SET_ACTIVITY", "args": {"pid": os.getpid(), "activity": activity}}
         )
 
@@ -108,7 +116,7 @@ class DiscordIPC:
     def _frame(self, payload):
         payload["nonce"] = str(uuid.uuid4())
         self._write(_OP_FRAME, payload)
-        self._read_reply()
+        return self._error(self._read_reply())
 
     # -- framing ----------------------------------------------------------
 
